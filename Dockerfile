@@ -26,6 +26,7 @@ RUN pip install --upgrade pip \
     && mkdir -p /opt/astranet \
     && python tools/fetch_weights.py --url "$WEIGHTS_URL" --novelty-url "$NOVELTY_URL" --dest /opt/astranet \
     && rm -f /opt/astranet/astranet_checkpoints.tar.gz \
+    && chmod -R a+rX /opt/astranet \
     && rm -rf /src
 
 # Fail the build if the ensemble or the novelty stage does not load.
