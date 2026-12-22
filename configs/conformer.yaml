@@ -1,0 +1,16 @@
+backbone: conformer
+epochs: 80
+batch_size: 128
+lr: 4.0e-4
+weight_decay: 3.0e-4
+emb_dim: 256
+dropout: 0.20
+drop_path: 0.12
+use_mae: true
+meta_dropout_z: 0.40
+meta_dropout_phase: 0.50
+mixup_prob: 0.35
+log_grid_len: 3072
+wl_log_min: 2800.0
+wl_log_max: 9000.0
+seeds: [42, 123, 7]

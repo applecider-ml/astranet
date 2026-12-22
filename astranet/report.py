@@ -6,7 +6,8 @@
 `result` is the dictionary returned by astranet.skyportal.analyze and `grids` the accepted spectra on
 the model grid (one row per accepted spectrum, in the order of result["results"]["spectra"]).
 The page shows the spectra with the class of each one, the class probabilities of the object, the
-votes of the twelve members, and the novelty p-value against the alarm rates."""
+votes of the twelve members, and the novelty false-alarm rate against alarms of one per day, week,
+month and year."""
 from __future__ import annotations
 
 import numpy as np
@@ -42,6 +43,9 @@ def make_report(result: dict, grids, path, title: str = "") -> str:
     sub = f"{obj['predicted']}  {obj['probability']:.2f}   ·   {obj['n_spectra']} spectr{'um' if obj['n_spectra'] == 1 else 'a'}, {obj['spectra_agreeing']} agreeing"
     sub += f"   ·   redshift {z:.4g}" if z is not None else "   ·   no redshift"
     if obj.get("n_rejected"): sub += f"   ·   {obj['n_rejected']} rejected"
+    cp90 = (nov.get("conformal") or {}).get("sets", {}).get("90%")
+    if cp90 is not None:
+        sub += "   ·   CP90: {" + (", ".join(cp90) if cp90 else "empty") + "}"
     fig.text(0.055, 0.905, sub, fontsize=10.5, color=INK, va="center")
 
     # spectra
@@ -77,15 +81,20 @@ def make_report(result: dict, grids, path, title: str = "") -> str:
     # novelty
     ax = fig.add_subplot(gs[2, 1]); ax.set_title("Novelty against ordinary objects", loc="left", fontsize=9.5, color=INK)
     if nov.get("status") == "ok":
-        p = max(float(nov["p_value"]), 1e-3); rates = [0.15, 0.10, 0.05, 0.01]; edges = [1.0] + rates + [5e-4]; shades = ["#f9fafb", PALE, "#fbcfe1", PINK, ACCENT]
+        rate = float(nov.get("objects_per_year") or 2200); far = max(float(nov.get("far_per_year", nov["p_value"] * rate)), 0.3)
+        floor = float(nov.get("far_floor_per_year", rate / (nov.get("n_calibration", 0) + 1)))
+        hi = max(rate, 400.0); levels = [(365.25, "1/day"), (365.25 / 7, "1/week"), (12.0, "1/month"), (1.0, "1/year")]
+        edges = [hi] + [v for v, _ in levels] + [0.3]; shades = ["#f9fafb", PALE, "#fbcfe1", PINK, ACCENT]
         for a, b, c in zip(edges[:-1], edges[1:], shades): ax.axvspan(b, a, color=c, lw=0)
-        for r in rates: ax.text(r * 0.93, 0.93, f"{int(round(r * 100))}%", ha="left", va="top", fontsize=7.5, color="white" if r == 0.01 else INK, rotation=90, transform=ax.get_xaxis_transform())
-        ax.plot([p], [0.42], marker="v", ms=12, color=INK, mec="white", mew=1.4, clip_on=False, zorder=5)
-        ax.set_xscale("log"); ax.set_xlim(1.0, 5e-4); ax.set_ylim(0, 1); ax.set_yticks([])
-        word = f"alarm at {nov['alarm_rate']}" if nov.get("alarm_rate") else "no alarm"
+        for (v, name), c in zip(levels, shades[1:]): ax.text(v * 0.9, 0.93, name, ha="left", va="top", fontsize=7.5, color="white" if v <= 1 else INK, transform=ax.get_xaxis_transform())
+        if floor > 0.3: ax.axvspan(floor, 0.3, facecolor="none", hatch="////", edgecolor="#9ca3af", lw=0, zorder=3)
+        ax.plot([far], [0.42], marker="v", ms=12, color=INK, mec="white", mew=1.4, clip_on=False, zorder=5)
+        ax.set_xscale("log"); ax.set_xlim(hi, 0.3); ax.set_ylim(0, 1); ax.set_yticks([])
+        lvl = nov.get("far_alarm_level"); word = f"alarm at FAR {lvl}" if lvl else "no alarm"
         strat = "redshift known" if nov.get("stratum") == "redshift" else "redshift unknown"
-        fig.text(0.975, 0.905, f"novelty p = {nov['p_value']:.3f}   ·   {word}", fontsize=10.5, color=DEEP if nov.get("alarm_rate") else INK, ha="right", va="center", fontweight="bold" if nov.get("alarm_rate") else "normal")
-        ax.set_xlabel(f"p-value among {nov.get('n_calibration')} ordinary objects ({strat})")
+        fig.text(0.975, 0.905, f"novelty FAR {nov.get('far', '')}   ·   {word}", fontsize=10.5, color=DEEP if lvl else INK, ha="right", va="center", fontweight="bold" if lvl else "normal")
+        ax.set_xlabel(f"false alarms per year  (p = {nov['p_value']:.4f}, {strat}, {rate:.0f} objects/yr)", fontsize=8.5)
+        if floor > 0.3: ax.text(0.995, 0.06, "hatched: not resolvable", ha="right", va="bottom", fontsize=6.5, color="white", transform=ax.transAxes, zorder=6)
     else:
         ax.axis("off"); ax.text(0.0, 0.5, f"novelty stage {nov.get('status', 'off')}" + (f": {nov['reason']}" if nov.get("reason") else ""), va="center", fontsize=9, color=MUTED)
     fig.savefig(str(path), dpi=130); plt.close(fig)

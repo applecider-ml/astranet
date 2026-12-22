@@ -1,78 +1,340 @@
 #!/usr/bin/env python3
-"""Build the novelty bundle of the service (models/novelty.joblib).
+"""Build the ASTRANet-Sentinel and ASTRANet-CP service bundle (models/novelty.joblib).
 
-    python tools/build_novelty.py --service-dir <dir with svc_{val,test,rare}.npz> --out models/novelty.joblib
+    python tools/build_novelty.py --cache <cache dir> --data <data dir> --out models/novelty.joblib
 
-Inputs: cache/astranet12 (training rows: reference of LUNA; meta of val, test, rare), the ensemble outputs in the
-service condition (pipelines/extract_service.py: redshift as catalogued, phase withheld) and the flux tensors of data/.
-Ordinary objects: the validation objects and the novae of the rare set. Exposed anomalies: the other rare classes.
-The ExtraTrees head is fitted on all of them; its thresholds come from out-of-fold scores of the ordinary objects
-(5 folds), one set per redshift stratum. The test objects enter nowhere and measure the realised alarm rates.
+Inputs:
+  - <cache>/train.npz + train_meta.pkl (training features for unsupervised LUNA/geometry/PCA/xview fit)
+  - <cache>/svc_{val,test,rare}.npz + {val,test,rare}_meta.pkl (service condition: z as catalogued, phase withheld)
+  - <data>/object-split/{train,val,test}.pt and <data>/rare_unknown.pt (or data/{train,val,test}.pt + data_rare/rare_unknown.pt)
+
+Ordinary objects: validation objects and novae from the out-of-taxonomy sample.
+Exposed anomalies: the 60 non-nova rare objects across nine classes.
+Thresholds come from 5-fold out-of-fold scores of the ordinary objects, one set
+per redshift stratum (redshift known or unknown). Test objects enter nowhere in
+fitting or calibration and measure the realised alarm rates.
 """
-import argparse, json, pickle, sys
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pickle
+import sys
 from collections import defaultdict, deque
 from pathlib import Path
-import numpy as np, torch, joblib
-from sklearn.ensemble import ExtraTreesClassifier
+
+import joblib
+import numpy as np
+import torch
+from scipy.special import softmax
 from sklearn.model_selection import StratifiedKFold
 
-REPO = Path(__file__).resolve().parents[1]; sys.path[:0] = [str(REPO / "pipelines"), str(REPO)]
-from _common import load_cache, load_config, make_astra_config                      # noqa: E402
-from astranet.model import build_hierarchy_mappings                                  # noqa: E402
-from astranet.novelty import luna_dict                                              # noqa: E402
-from astranet.novelty import Novelty, descriptors, redshift_known, conformal_threshold, RATES  # noqa: E402
-from luna import LUNAPipeline                                                        # noqa: E402
-import luna                                                                          # noqa: E402
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from astranet.model import CLASS_NAMES, FINE_TO_COARSE, SUBTYPE_LIST, map_subtype
+from astranet.novelty import (
+    GEO7_METHODS,
+    NATIVE_NAMES,
+    RATES,
+    Novelty,
+    _to_nlp,
+    compute_native_scores,
+    conformal_threshold,
+    fit_clean_geom_model,
+    fit_crossview_model,
+    fit_loc_pca_model,
+    fit_nonneg_logistic,
+    luna_dict,
+    redshift_known,
+    rest_physics,
+    score_clean_geom_model,
+    score_crossview_model,
+    score_loc_pca_model,
+)
+import luna
+from luna import LUNAPipeline
 
 NOVA = ("Novae", "Classical Nova")
 
 
-def head():
-    return ExtraTreesClassifier(n_estimators=300, min_samples_leaf=2, max_features="sqrt", class_weight="balanced", random_state=42, n_jobs=4)
+def _find_pt(data_dir: Path, split: str) -> Path:
+    cands = (
+        [data_dir / "rare_unknown.pt", data_dir / "data_rare/rare_unknown.pt"]
+        if split == "rare"
+        else [data_dir / f"object-split/{split}.pt", data_dir / f"data/{split}.pt", data_dir / f"{split}.pt"]
+    )
+    for p in cands:
+        if p.exists():
+            return p
+    raise FileNotFoundError(f"cannot locate {split}.pt under {data_dir}")
 
 
-def aligned_flux(raw, meta, rare):
+def aligned_flux(raw, meta, rare: bool) -> np.ndarray:
     ids = np.asarray(raw["obj_id"]).astype(str) if rare else np.array([str(m["obj_id"]) for m in raw["meta"]])
     files = np.asarray(raw["file_path"]).astype(str) if rare else np.array([str(m["file_path"]) for m in raw["meta"]])
     index = defaultdict(deque)
-    for i, k in enumerate(zip(ids, files)): index[k].append(i)
+    for i, k in enumerate(zip(ids, files)):
+        index[k].append(i)
     order = np.array([index[(str(m["obj_id"]), str(m["file_path"]))].popleft() for m in meta])
-    X = np.asarray(raw["flux"] if rare else raw["X"], dtype=np.float32).reshape(len(ids), -1)[order]; assert X.shape[1] == 4096
+    X = np.asarray(raw["flux"] if rare else raw["X"][:, 0], dtype=np.float32).reshape(len(ids), -1)[order]
+    assert X.shape[1] == 4096
     return X
+
+
+def _q_conf(s: np.ndarray, alpha: float) -> float | None:
+    k = math.ceil((len(s) + 1) * (1.0 - alpha))
+    return float(np.sort(s)[k - 1]) if 0 < k <= len(s) else None
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cache", default=str(REPO / "cache/astranet12")); ap.add_argument("--data", default=str(REPO / "data")); ap.add_argument("--service-dir", required=True)
-    ap.add_argument("--out", default=str(REPO / "models/novelty.joblib")); ap.add_argument("--report", default=str(REPO / "results/novelty_service.json")); ap.add_argument("--dump-features")
-    a = ap.parse_args(); cache, data = Path(a.cache), Path(a.data)
-    ac = make_astra_config(load_config(str(REPO / "configs/spectranet.yaml"))); f2c, _, _ = build_hierarchy_mappings(ac.hierarchy, ac.class_names)
-    train = load_cache(cache, "train"); pipe = LUNAPipeline(combiner="rank", fine_to_coarse=f2c); pipe.fit(luna_dict(train)); methods = list(pipe.active_methods)
-    Dtr = descriptors(aligned_flux(torch.load(data / "object-split/train.pt", weights_only=False, map_location="cpu"), train["meta"], False))
-    med = np.median(Dtr, 0); iqr = np.diff(np.percentile(Dtr, [25, 75], axis=0), axis=0)[0] + 1e-6
-    nov = Novelty(dict(luna=pipe, methods=methods, phys_med=med, phys_iqr=iqr)); O = {}
-    for s, cname, rawf in (("val", "val", "object-split/val.pt"), ("test", "test", "object-split/test.pt"), ("rare", "rare_unknown_combined", "rare_unknown.pt")):
-        meta = pickle.load(open(cache / f"{cname}_meta.pkl", "rb")); f = np.load(Path(a.service_dir) / f"svc_{s}.npz"); raw = torch.load(data / rawf, weights_only=False, map_location="cpu")
-        X = aligned_flux(raw, meta, s == "rare"); S = nov.luna_scores(f["emb"], f["proj_fine"], f["fine_logits"], f["coarse_logits"]); P = nov.scaled_descriptors(X)
-        ids = np.array([str(m["obj_id"]) for m in meta]); z = np.array([m.get("z") if m.get("z") is not None else np.nan for m in meta], float); u, inv = np.unique(ids, return_inverse=True)
-        O[s] = dict(ids=u, X=np.stack([Novelty.object_vector(f["emb"][inv == i], P[inv == i], S[inv == i]) for i in range(len(u))]), zk=np.array([any(redshift_known(v) for v in z[inv == i]) for i in range(len(u))]))
+    ap.add_argument("--cache", default=str(REPO / "cache/astranet"))
+    ap.add_argument("--data", default=str(REPO / "data"))
+    ap.add_argument("--out", default=str(REPO / "models/novelty.joblib"))
+    ap.add_argument("--report", default=str(REPO / "results/novelty_service.json"))
+    a = ap.parse_args()
+    cache, data = Path(a.cache), Path(a.data)
+
+    tr = dict(np.load(cache / "train.npz"))
+    meta = {s: pickle.load(open(cache / f"{s}_meta.pkl", "rb")) for s in ("train", "val", "test", "rare")}
+    svc = {s: dict(np.load(cache / f"svc_{s}.npz")) for s in ("val", "test", "rare")}
+    raw_flux = {
+        s: aligned_flux(torch.load(_find_pt(data, s), weights_only=False, map_location="cpu"), meta[s], s == "rare")
+        for s in ("train", "val", "test", "rare")
+    }
+    zs = {
+        s: np.array([m.get("z") if m.get("z") is not None else np.nan for m in meta[s]], dtype=np.float64)
+        for s in ("train", "val", "test", "rare")
+    }
+
+    y_tr_fine = tr["labels"].astype(int)
+    y_tr_sub = np.array([SUBTYPE_LIST[map_subtype(m.get("class", "?"), CLASS_NAMES[int(y)])]
+                         for m, y in zip(meta["train"], y_tr_fine)])
+
+    # 1. Fit LUNA 16 on train only (normalize each 128-d projection block to match live Ensemble.features)
+    tr_luna = luna_dict(tr)
+    pf_tr = tr_luna["projections"].copy()
+    if pf_tr.shape[1] == 256:
+        pf_tr[:, :128] /= np.maximum(np.linalg.norm(pf_tr[:, :128], axis=1, keepdims=True), 1e-8)
+        pf_tr[:, 128:] /= np.maximum(np.linalg.norm(pf_tr[:, 128:], axis=1, keepdims=True), 1e-8)
+    tr_luna["projections"] = pf_tr
+    pipe = LUNAPipeline(combiner="rank", fine_to_coarse=np.asarray(FINE_TO_COARSE, dtype=int))
+    pipe.fit(tr_luna)
+    methods = list(pipe.active_methods)
+
+    # 2. Rest-frame physics descriptors (scaled on train)
+    phys2 = {s: rest_physics(raw_flux[s], zs[s]) for s in ("train", "val", "test", "rare")}
+    p2_med = np.median(phys2["train"], 0).astype(np.float32)
+    p2_iqr = (np.subtract(*np.percentile(phys2["train"], [75, 25], 0)) + 1e-6).astype(np.float32)
+    phys2_z = {s: np.clip((phys2[s] - p2_med) / p2_iqr, -10.0, 10.0) for s in phys2}
+
+    # 3. Fit clean 19-subtype geometric scorers, cross-view physics, and localized rest-frame PCA on train
+    geom_full = fit_clean_geom_model(tr["emb"], y_tr_sub, y_tr_fine)
+    geom_conf = fit_clean_geom_model(tr["emb"][:, :256], y_tr_sub, y_tr_fine)
+    geom_snse = fit_clean_geom_model(tr["emb"][:, 256:], y_tr_sub, y_tr_fine)
+    geom_spec = fit_clean_geom_model(tr["emb_spec"], y_tr_sub, y_tr_fine)
+    geom_phys2 = fit_clean_geom_model(phys2_z["train"], y_tr_sub, y_tr_fine)
+    xview = fit_crossview_model(phys2_z["train"], y_tr_fine)
+    loc_pca = fit_loc_pca_model(raw_flux["train"], zs["train"], y_tr_fine)
+    # Set loc_pca fallback from val median
+    val_loc_raw = score_loc_pca_model(loc_pca, raw_flux["val"], zs["val"], svc["val"]["fine_logits"].argmax(1))
+    loc_pca["fallback"] = np.nanmedian(val_loc_raw, axis=0).astype(np.float64)
+
+    # Train medians for z-consistency missing-z fallback
+    has_tr = np.isfinite(zs["train"]) & (zs["train"] > 0.001)
+    tr_z_err = np.abs(tr["z_mu"][has_tr] - np.log1p(zs["train"][has_tr]))
+    tr_z_zsc = tr_z_err / np.maximum(tr["z_sig"][has_tr], 1e-3)
+    med_z_err, med_z_zsc = float(np.median(tr_z_err)), float(np.median(tr_z_zsc))
+
+    names = (
+        [f"v2luna_{m}" for m in methods]
+        + [f"v2full_{k}" for k in geom_full["names"]]
+        + [f"v2conf_{k}" for k in geom_conf["names"]]
+        + [f"v2snse_{k}" for k in geom_snse["names"]]
+        + [f"v2spec_{k}" for k in geom_spec["names"]]
+        + [f"phys2_{k}" for k in geom_phys2["names"]]
+        + [f"nat_{k}" for k in NATIVE_NAMES]
+        + [f"xview_{k}" for k in xview["names"]]
+        + [f"loc_{k}" for k in loc_pca["names"]]
+    )
+    idx_map = {n: i for i, n in enumerate(names)}
+    geo_all_idx = np.array(
+        [idx_map[f"v2luna_{m}"] for m in GEO7_METHODS if f"v2luna_{m}" in idx_map]
+        + [idx_map[k] for k in (
+            "v2full_sub_mahal_shared", "v2conf_sub_mahal_shared", "v2snse_sub_mahal_shared",
+            "v2spec_sub_mahal_shared", "v2full_sub_whitened_knn",
+            "nat_mae_f_mean", "nat_mae_f_p95", "nat_mae_n_p95", "nat_mae_red_p95",
+            "nat_z_sig", "nat_z_zscore", "nat_sub_entropy",
+            "xview_pred_cls_phys_mahal", "xview_phys_emb_nll", "loc_loc_pca_p95_pred", "loc_loc_pca_red_p95_pred",
+        )],
+        dtype=int,
+    )
+    clean_idx = np.array([idx_map[k] for k in names if not any(bad in k for bad in ("_lof", "_iforest", "_hec"))], dtype=int)
+
+    proto = Novelty(dict(
+        luna=pipe, methods=methods, phys_med=p2_med, phys_iqr=p2_iqr,
+        geom_full=geom_full, geom_conf=geom_conf, geom_snse=geom_snse, geom_spec=geom_spec,
+        geom_phys=geom_phys2, xview=xview, loc_pca=loc_pca, med_z_err=med_z_err, med_z_zsc=med_z_zsc,
+    ))
+    M = {s: proto.score_matrix(svc[s], raw_flux[s], zs[s]) for s in ("val", "test", "rare")}
+
+    # Object grouping
+    O = {}
+    for s in ("val", "test", "rare"):
+        ids = np.array([str(m["obj_id"]) for m in meta[s]])
+        u, inv = np.unique(ids, return_inverse=True)
+        zk = np.array([any(redshift_known(v) for v in zs[s][inv == i]) for i in range(len(u))])
+        P_obj = np.stack([softmax(svc[s]["fine_logits"][inv == i].astype(np.float64), axis=1).mean(0) for i in range(len(u))])
+        O[s] = dict(ids=u, inv=inv, zk=zk, P=P_obj)
         if s == "rare":
-            cl = np.array([str(m["class"]) for m in meta]); O[s]["classes"] = np.array([cl[inv == i][0] for i in range(len(u))])
-        print(s, O[s]["X"].shape, "redshift known", int(O[s]["zk"].sum()), flush=True)
-    if a.dump_features:
-        np.savez_compressed(a.dump_features, **{f"{s}_{k}": v for s, d in O.items() for k, v in d.items()})
-    isn = np.isin(O["rare"]["classes"], NOVA); Xid = np.vstack([O["val"]["X"], O["rare"]["X"][isn]]); zid = np.r_[O["val"]["zk"], O["rare"]["zk"][isn]]; Xex = O["rare"]["X"][~isn]
-    X = np.vstack([Xid, Xex]); y = np.r_[np.zeros(len(Xid)), np.ones(len(Xex))]; oof = np.full(len(X), np.nan)
-    for tr, te in StratifiedKFold(5, shuffle=True, random_state=0).split(X, y): oof[te] = head().fit(X[tr], y[tr]).predict_proba(X[te])[:, 1]
-    cal = {"redshift": np.sort(oof[:len(Xid)][zid]), "no_redshift": np.sort(oof[:len(Xid)][~zid])}; thr = {k: {r: conformal_threshold(v, r) for r in RATES} for k, v in cal.items()}
-    clf = head().fit(X, y); st = clf.predict_proba(O["test"]["X"])[:, 1]; zt = O["test"]["zk"]; tk = np.where(zt, "redshift", "no_redshift")
-    rep = dict(ordinary_objects=int(len(Xid)), novae_among_ordinary=int(isn.sum()), exposed_rare_objects=int(len(Xex)), exposed_classes=sorted(set(O["rare"]["classes"][~isn])),
-               calibration={k: int(len(v)) for k, v in cal.items()}, out_of_fold_recall_exposed={f"{int(r * 100)}%": float(np.mean(oof[len(Xid):] > np.array([thr["redshift" if k else "no_redshift"][r] for k in O["rare"]["zk"][~isn]]))) for r in RATES},
-               test_objects=dict(n=int(len(st)), n_no_redshift=int((~zt).sum()), alarm_rate={f"{int(r * 100)}%": dict(all=float(np.mean(st > np.array([thr[k][r] for k in tk]))), redshift=float(np.mean(st[zt] > thr["redshift"][r])), no_redshift=float(np.mean(st[~zt] > thr["no_redshift"][r]))) for r in RATES}))
-    bundle = dict(version="1", luna=pipe, methods=methods, phys_med=med, phys_iqr=iqr, head=clf, calibration=cal, thresholds=thr, rates=RATES, luna_version=luna.__version__,
-                  condition="redshift as catalogued, phase withheld", info=rep)
-    Path(a.out).parent.mkdir(parents=True, exist_ok=True); joblib.dump(bundle, a.out, compress=3); Path(a.report).parent.mkdir(parents=True, exist_ok=True); json.dump(rep, open(a.report, "w"), indent=1)
-    print(json.dumps(rep, indent=1)); print("bundle", a.out, f"{Path(a.out).stat().st_size / 1e6:.1f} MB", flush=True)
+            cl = np.array([str(m["class"]) for m in meta[s]])
+            O[s]["classes"] = np.array([cl[inv == i][0] for i in range(len(u))])
+        else:
+            y_s = svc[s]["labels"].astype(int)
+            O[s]["y"] = np.array([y_s[inv == i][0] for i in range(len(u))], dtype=int)
+
+    is_nova_obj = np.isin(O["rare"]["classes"], NOVA)
+    is_nova_spec = np.isin([str(m["class"]) for m in meta["rare"]], NOVA)
+
+    # Reference empirical distribution on ordinary spectra (val + novae)
+    ref_mat = np.vstack([M["val"], M["rare"][is_nova_spec]])
+    ref_sorted = np.sort(ref_mat, axis=0).astype(np.float32)
+    n_ref = ref_sorted.shape[0]
+
+    def to_nlp_mat(mat: np.ndarray) -> np.ndarray:
+        out = np.empty_like(mat)
+        for j in range(mat.shape[1]):
+            idx = np.searchsorted(ref_sorted[:, j], mat[:, j], side="left")
+            out[:, j] = -np.log((n_ref - idx + 1.0) / (n_ref + 1.0))
+        return out
+
+    NLP = {s: to_nlp_mat(M[s]) for s in ("val", "test", "rare")}
+
+    def agg_obj(s: str):
+        inv = O[s]["inv"]
+        n_u = len(O[s]["ids"])
+        nm = np.stack([NLP[s][inv == i].mean(0) for i in range(n_u)])
+        nx = np.stack([NLP[s][inv == i].max(0) for i in range(n_u)])
+        nmm = 0.5 * (nm + nx)
+        return (
+            np.hstack([nm[:, clean_idx], nx[:, clean_idx]]),
+            nm[:, geo_all_idx].mean(1),
+            nmm[:, geo_all_idx].mean(1),
+        )
+
+    Xm_val, anc_val, zero_val = agg_obj("val")
+    Xm_tst, anc_tst, zero_tst = agg_obj("test")
+    Xm_rar, anc_rar, zero_rar = agg_obj("rare")
+
+    X_ord = np.vstack([Xm_val, Xm_rar[is_nova_obj]])
+    z_ord = np.r_[O["val"]["zk"], O["rare"]["zk"][is_nova_obj]]
+    anc_ord = np.r_[anc_val, anc_rar[is_nova_obj]]
+    zero_ord = np.r_[zero_val, zero_rar[is_nova_obj]]
+
+    X_ex = Xm_rar[~is_nova_obj]
+    z_ex = O["rare"]["zk"][~is_nova_obj]
+    anc_ex = anc_rar[~is_nova_obj]
+
+    anc_ref_sorted = np.sort(anc_ord).astype(np.float64)
+    X_all = np.vstack([X_ord, X_ex])
+    y_all = np.r_[np.zeros(len(X_ord)), np.ones(len(X_ex))]
+    anc_all_nlp = np.r_[_to_nlp(anc_ref_sorted, anc_ord), _to_nlp(anc_ref_sorted, anc_ex)]
+
+    oof = np.full(len(X_all), np.nan)
+    for tr_i, te_i in StratifiedKFold(5, shuffle=True, random_state=0).split(X_all, y_all):
+        w_f = fit_nonneg_logistic(X_all[tr_i], y_all[tr_i], l2=1.0)
+        nf_ref = np.sort(X_all[tr_i][y_all[tr_i] == 0] @ w_f)
+        oof[te_i] = _to_nlp(nf_ref, X_all[te_i] @ w_f) + anc_all_nlp[te_i]
+
+    cal = {"redshift": np.sort(oof[:len(X_ord)][z_ord]), "no_redshift": np.sort(oof[:len(X_ord)][~z_ord])}
+    thr = {k: {r: conformal_threshold(v, r) for r in RATES} for k, v in cal.items()}
+    zero_cal = {"redshift": np.sort(zero_ord[z_ord]), "no_redshift": np.sort(zero_ord[~z_ord])}
+    zero_thr = {k: {r: conformal_threshold(v, r) for r in RATES} for k, v in zero_cal.items()}
+
+    w_full = fit_nonneg_logistic(X_all, y_all, l2=1.0)
+    nn_ref_sorted = np.sort(X_ord @ w_full).astype(np.float64)
+
+    # ASTRANet-CP joint 2x2 conformal thresholds calibrated on validation objects (strictly zero test usage!)
+    sen_cut = float(np.quantile(zero_val, 0.80))
+    cnf_cut = float(np.quantile(1.0 - O["val"]["P"].max(1), 0.80))
+    g_val = 2 * (zero_val > sen_cut).astype(int) + ((1.0 - O["val"]["P"].max(1)) > cnf_cut).astype(int)
+    s_val = 1.0 - O["val"]["P"][np.arange(len(O["val"]["y"])), O["val"]["y"]]
+    cp_info = dict(
+        classes=list(CLASS_NAMES),
+        sentinel_cut=sen_cut,
+        confidence_cut=cnf_cut,
+        joint_thresholds={
+            "90%": [_q_conf(s_val[g_val == k], 0.10) for k in range(4)],
+            "95%": [_q_conf(s_val[g_val == k], 0.05) for k in range(4)],
+        },
+    )
+
+    st_tst = _to_nlp(nn_ref_sorted, Xm_tst @ w_full) + _to_nlp(anc_ref_sorted, anc_tst)
+    zt = O["test"]["zk"]
+    tk = np.where(zt, "redshift", "no_redshift")
+    rep = dict(
+        ordinary_objects=int(len(X_ord)),
+        novae_among_ordinary=int(is_nova_obj.sum()),
+        exposed_rare_objects=int(len(X_ex)),
+        exposed_classes=sorted(set(O["rare"]["classes"][~is_nova_obj])),
+        calibration={k: int(len(v)) for k, v in cal.items()},
+        out_of_fold_recall_exposed={
+            f"{int(r * 100)}%": float(np.mean(oof[len(X_ord):] > np.array([thr["redshift" if z else "no_redshift"][r] for z in z_ex])))
+            for r in RATES
+        },
+        test_objects=dict(
+            n=int(len(st_tst)),
+            n_no_redshift=int((~zt).sum()),
+            alarm_rate={
+                f"{int(r * 100)}%": dict(
+                    all=float(np.mean(st_tst > np.array([thr[k][r] for k in tk]))),
+                    redshift=float(np.mean(st_tst[zt] > thr["redshift"][r])),
+                    no_redshift=float(np.mean(st_tst[~zt] > thr["no_redshift"][r])),
+                )
+                for r in RATES
+            },
+        ),
+    )
+
+    bundle = dict(
+        luna=pipe,
+        methods=methods,
+        score_names=names,
+        phys_med=p2_med,
+        phys_iqr=p2_iqr,
+        geom_full=geom_full,
+        geom_conf=geom_conf,
+        geom_snse=geom_snse,
+        geom_spec=geom_spec,
+        geom_phys=geom_phys2,
+        xview=xview,
+        loc_pca=loc_pca,
+        med_z_err=med_z_err,
+        med_z_zsc=med_z_zsc,
+        ref_sorted=ref_sorted,
+        geo_all_idx=geo_all_idx,
+        clean_idx=clean_idx,
+        nonneg_w=w_full,
+        anc_ref_sorted=anc_ref_sorted,
+        nn_ref_sorted=nn_ref_sorted,
+        calibration=cal,
+        thresholds=thr,
+        zero_calibration=zero_cal,
+        zero_thresholds=zero_thr,
+        conformal=cp_info,
+        rates=RATES,
+        luna_version=luna.__version__,
+        condition="redshift as catalogued, phase withheld",
+        info=rep,
+    )
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, a.out, compress=3)
+    Path(a.report).parent.mkdir(parents=True, exist_ok=True)
+    json.dump(rep, open(a.report, "w"), indent=1)
+    print(json.dumps(rep, indent=1))
+    print("bundle", a.out, f"{Path(a.out).stat().st_size / 1e6:.1f} MB", flush=True)
 
 
 if __name__ == "__main__":

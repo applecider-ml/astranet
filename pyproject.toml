@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "astranet"
 version = "1.0.0"
-description = "ASTRANet: spectroscopic classification and object-level novelty detection for transients"
+description = "ASTRANet: anomaly-aware spectroscopic transient classification, ASTRANet-Sentinel novelty detection, and ASTRANet-CP conformal calibration"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
